@@ -1,0 +1,4 @@
+*.class
+solution/out/
+.DS_Store
+Thumbs.db
