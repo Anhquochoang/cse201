@@ -2,150 +2,132 @@
 
 ## 1. Final Algorithm
 
-The compressor in `Main.java` partitions a 2D labelled grid of size $W \times H$ ($1 \le W, H \le 4096$, $W \cdot H \le 4{,}194{,}304$) into non-overlapping axis-aligned monochromatic rectangles while strictly respecting the parent-block grid of cell dimensions $P_x \times P_y$.
+Our final compressor in `Main.java` (`CHORD_MIS_BEST`) partitions each parent region independently, because no output rectangle is allowed to cross a parent boundary. Processing parent regions independently shrinks the active working set from up to $4{,}194{,}304$ cells to a single parent block of size $W \times H$ (`parent_x` $\times$ `parent_y`), eliminates global coordination overhead, and guarantees that every emitted rectangle satisfies parent containment by construction.
 
-1. **Parent-Block Decomposition:** Because output regions are forbidden from crossing parent-block boundaries, the globally optimal partition is the union of independent optimal partitions of each $P_x \times P_y$ parent block. Every parent block $(b_x, b_y)$ with origin $(o_x, o_y) = (b_x P_x, b_y P_y)$ is therefore solved independently.
-2. **Uniform-Block Fast Path:** Before allocating or copying any symmetry variant, the solver scans the parent block in `grid`. If every cell matches the top-left tag, it emits a single rectangle `(ox, oy, pw, ph, label)` immediately in $O(P_x P_y)$ time.
-3. **8-Symmetry Transformation:** To eliminate scan-order bias (top-to-bottom vs. bottom-to-top, left-to-right vs. right-to-left, row-major vs. column-major), the block is mapped into a contiguous working array `work` under each of the 8 dihedral symmetries (`sym = 0..7`), encoded by 3 bits:
-   - Bit 0 (`flipX`): mirror horizontal axis ($x' = P_x - 1 - x$)
-   - Bit 1 (`flipY`): mirror vertical axis ($y' = P_y - 1 - y$)
-   - Bit 2 (`swapXY`): transpose axes ($x' \leftrightarrow y'$, using 32×32 cache-blocked tiling so large transposes avoid cache thrashing).
-4. **Two Greedy Expansion Rules:** Scanning `work` in row-major order $(r, c)$, whenever an uncovered cell (`work[r * tw + c] >= 0`) with label `tag` is found:
-   - **Rule 0 (Row-first maximal):** Expand width `w` maximally to the right along row `r`, then expand height `h` downward row by row while all `w` cells in `[c, c + w - 1]` still equal `tag`.
-   - **Rule 1 (Max-area anchored):** Scan downward from `r` while maintaining the tightest monochromatic prefix width `curW` starting at `c`, and pick the pair `(w, h)` maximizing `w * h` (with upper-bound pruning when `curW * (th - r) <= bestArea`).
-5. **Early Stopping and Adaptive Tiering:**
-   - **Tier 1 (`blockArea <= 16,384`, covering all public tests `0.in..8.in`):** Runs all **16 variants** (`2 rules × 8 symmetries`). Any variant whose region count reaches `bestCount` aborts immediately. The winning variant's packed rectangles are emitted.
-   - **Tier 2 (`16,384 < blockArea <= 262,144`):** Runs **8 Rule-0 symmetries** (`sym = 0..7`) in count-only mode with early stopping, then replays `bestSym` once directly to stdout.
-   - **Tier 3 (`blockArea > 262,144`, e.g., a single `4096 × 1024` parent):** Runs **4 orthogonal Rule-0 symmetries** (`sym ∈ {0, 1, 4, 5}`) in count-only mode with early stopping, then replays `bestSym` once directly to stdout.
-6. **Sentinel Marking & Inverse Coordinate Mapping:** Selected rectangles are marked directly in `work` with sentinel `-1` (`COVERED`), avoiding a separate `boolean[]` matrix. A transformed rectangle `(c, r, w, h)` is mapped back to original model coordinates via:
-   - `fx1 = swapXY ? r : c`, `fx2 = swapXY ? (r + h - 1) : (c + w - 1)`
-   - `fy1 = swapXY ? c : r`, `fy2 = swapXY ? (c + w - 1) : (r + h - 1)`
-   - `rx = ox + (flipX ? (pw - 1 - fx2) : fx1)`, `ry = oy + (flipY ? (ph - 1 - fy2) : fy1)`
-   - `rw = fx2 - fx1 + 1`, `rh = fy2 - fy1 + 1`.
+For each parent block with bottom-left origin `(px0, py0)` and dimensions $W \times H$, the compressor applies a three-tier strategy:
+
+1. **Uniform-parent fast path**: Scan the $W \times H$ cells against the bottom-left cell. If every cell shares the same label, emit a single rectangle `(px0, py0, W, H, label)` immediately and move to the next parent.
+2. **1D-parent fast path**: If $W = 1$ or $H = 1$, run exact 1D run-length encoding along the non-unit axis, which is provably minimum.
+3. **Cogrid-Chord Maximum Independent Set (`CHORD_MIS_BEST`)**:
+   - **Natural boundary cuts**: Initialize `hCut` and `vCut` boolean arrays along every internal grid edge separating two cells of different labels.
+   - **Concave vertex detection**: Scan every interior grid vertex `(gx, gy)` ($1 \le gx < W$, $1 \le gy < H$) and examine its four incident cells `(bl, br, tl, tr)`. A vertex is concave for label $L$ if and only if exactly 3 of the 4 cells have label $L$ and 1 cell differs (creating a $270^\circ$ interior corner). No vertex can be concave for more than one label, and diagonal checkerboard contacts (2-vs-2) already have all four incident edges cut.
+   - **Cogrid-chord construction (Ferrari–Sankar–Sklansky)**: For each label $L$ with concave vertices, cast rays inward along grid lines from each concave vertex. Whenever an axis-aligned segment connects two concave vertices of $L$ strictly through cells of label $L$ on both sides, record a horizontal cogrid chord `(x1, x2, gy)` or vertical cogrid chord `(gx, y1, y2)`.
+   - **Exact Maximum Independent Set via Hopcroft–Karp + König's Theorem**: Because horizontal chords of $L$ are pairwise vertex-disjoint and vertical chords of $L$ are pairwise vertex-disjoint, their intersection graph (including shared endpoints) is bipartite. We build this bipartite graph, compute a maximum cardinality matching with Hopcroft–Karp, and extract the dual maximum independent set (MIS) via an alternating-path BFS from unmatched horizontal chords (König's theorem). Cutting every selected MIS chord resolves two concave vertices per cut.
+   - **Unresolved-ray resolution & dual orientation selection**: Each remaining unresolved concave vertex shoots a single ray until it hits the parent boundary or an existing full perpendicular cut. Because some hole-rich blocks can favor horizontal rays over vertical rays (or vice versa), `CHORD_MIS_BEST` evaluates vertical unresolved rays (`bufA`) and, only when unresolved vertices actually exist, also evaluates horizontal unresolved rays (`bufB`) and cross-checks `ROW_RLE` / `COL_RLE` when more than 4 rectangles are produced, emitting whichever valid partition has the fewest rectangles.
+   - **Safety & deadline fallback**: Any parent larger than `65,536` cells (e.g. a $2048 \times 2048$ single parent), any partition failing the extraction invariant check, or any parent reached after $2.8\,\text{s}$ of wall-clock elapsed time automatically falls back to `DUAL_RLE` (the smaller of row-wise and column-wise 2D run-length merging), guaranteeing well under the $5\,\text{s}$ limit.
 
 ## 2. Data Structures
 
-- **`byte[] grid` (length $W \cdot H$):** Stores mapped label IDs (`0..5`) in row-major order (`y * xCount + x`), using 1 byte per cell instead of `String` or `char[][]` object references (~4 MiB max).
-- **`int[] charToId` (length 128) & `byte[][] idToLabelBytes`:** Maps ASCII tag characters to dense IDs `0..k-1` ($k \le 6$) and stores pre-encoded UTF-8/ASCII label bytes so output serialization allocates zero `String` objects.
-- **`byte[] work` (length $P_x \cdot P_y$):** Single reusable working buffer allocated once for one parent block. Holds label IDs (`0..5`) for uncovered cells and `-1` (`COVERED`) for covered cells.
-- **`long[] curRects`, `long[] bestRects` (Tier 1 only, length $\le 16{,}384$, 128 KiB each):** Bit-packed rectangle records (`x` 12 bits | `y` 12 bits | `w - 1` 12 bits | `h - 1` 12 bits | `tag` 8 bits). Swapping the best solution takes $O(1)$ reference swap with zero array copying.
-- **`FastWriter` (`byte[65536]`):** 64 KiB output buffer that formats integers and label bytes directly into `System.out` without `StringBuilder`, `PrintWriter`, or per-line allocations.
+All performance-critical paths use flat primitive arrays and pre-allocated reusable buffers to avoid object-per-cell or per-parent garbage collection:
+
+- **Input grid (`byte[] grid`)**: A single row-major `byte[]` of length `x_count * y_count` (`4 MiB` at the $4{,}194{,}304$-cell limit), indexed by `y * x_count + x` where `y = 0` is the bottom row. Each ASCII tag is mapped in $O(1)$ via a `byte[128] tagToId` lookup table to compact label IDs `0..numLabels-1`, and output names are stored once as UTF-8 `byte[][] idToLabelBytes`.
+- **Fast byte I/O (`FastReader`, `FastWriter`)**: 1 MiB `byte[]` buffers read directly from `System.in` and write directly to `System.out` using custom ASCII integer formatting and `System.arraycopy`, avoiding `Scanner`, `BufferedReader.readLine()` per grid row, and `String` concatenation.
+- **Cut grids (`boolean[] hCut`, `boolean[] vCut`, `boolean[] cellVisited`)**: Flat arrays of size $(H+1)W$, $H(W+1)$, and $WH$ allocated once in `Main`'s constructor when $WH \le 65{,}536$, plus base copies `hCutBase`/`vCutBase` so the second unresolved-ray orientation resets in a single `System.arraycopy`.
+- **Concave vertex linked lists (`labelHead[]`, `cvGx[]`, `cvGy[]`, `cvMissing[]`, `cvNext[]`)**: Primitive linked lists grouped by label ID so iterating concave vertices per label touches only actual concave vertices rather than rescanning the whole block.
+- **Bipartite graph & Hopcroft–Karp (`hChordAt[]`, `csrHead[]`, `csrTo[]`, `csrNext[]`, `matchH[]`, `matchV[]`, `distH[]`, `bfsQueue[]`, `visH[]`, `visV[]`)**: Horizontal chords are painted onto `hChordAt` (cleared incrementally after use) so vertical chords discover all intersections in $O(\sum \text{chord lengths})$ without $O(H \cdot V)$ quadratic pair checks. Adjacency is stored in primitive linked-list CSR arrays.
+- **Rectangle output buffers (`RectBuffer`: `int[] x, y, w, h`, `byte[] lbl`)**: Reusable struct-of-arrays buffers (`bufA`, `bufB`) holding candidate partitions for comparison before emitting the smallest buffer.
 
 ## 3. Correctness Reasoning
 
-We establish four invariants guaranteeing that every output is a valid exact partition:
-
-1. **Exact Coverage & No Overlap:** In every variant, `work` is initialized with exact copies of all $P_x P_y$ cells in the parent block (all $\ge 0$). Whenever a rectangle $[c, c+w-1] \times [r, r+h-1]$ is chosen, the algorithm first checks that all cells in the rectangle equal `tag` ($\ge 0$, hence uncovered), and immediately overwrites every cell in that rectangle with `-1` (`COVERED`). The scan loop visits every coordinate $(r, c)$ and skips a cell if and only if `work[r * tw + c] == -1`. Therefore, every cell is covered at least once (the scan terminates only after visiting all $(r, c)$) and at most once (covered cells cannot match `tag >= 0`).
-2. **Label Preservation:** Because both Rule 0 and Rule 1 only accept cells whose value in `work` equals the starting cell's `tag`, every cell inside an emitted rectangle has the original label mapped by `idToLabelBytes[tag]`.
-3. **Bounds & Parent-Block Containment:** Every rectangle in `work` satisfies $0 \le c \le c + w - 1 < t_w$ and $0 \le r \le r + h - 1 < t_h$ with $w, h \ge 1$. Applying the bijective inverse symmetry maps $[0, t_w - 1] \times [0, t_h - 1]$ back onto $[0, P_x - 1] \times [0, P_y - 1]$, so after adding $(o_x, o_y) = (b_x P_x, b_y P_y)$ every emitted rectangle lies strictly inside $[b_x P_x, (b_x + 1)P_x - 1] \times [b_y P_y, (b_y + 1)P_y - 1]$ — within both the model bounds and a single parent block.
-4. **Input/Output Format Safety:** Parsing handles both `\r\n` and `\n` line endings and explicitly separates `tag,label` headers up to the blank line before reading `y_count` grid rows (with row 0 corresponding to `y = 0`, matching `tests/0.in` and `tests/0.out`).
+1. **Input orientation and coordinate system**: Verified against `tests/0.in` and `tests/0.out`, the first grid row in the input corresponds to `y = 0` (bottom row) and rows advance upward to `y = y_count - 1`. Columns run left-to-right from `x = 0` to `x = x_count - 1`. Every emitted rectangle `(px0 + x, py0 + y, w, h, label)` uses zero-based minimum coordinates directly matching this layout.
+2. **Parent-region containment**: Every parent block covers $[px_0, px_0 + W) \times [py_0, py_0 + H)$ where $W = \text{parent\_x}$ and $H = \text{parent\_y}$ divide `x_count` and `y_count`. Because every algorithm runs strictly within local coordinates $[0, W) \times [0, H)$ and translates by `(px0, py0)`, no rectangle can ever cross a parent boundary or exceed map bounds.
+3. **Exact cover and label preservation**:
+   - In the uniform fast path, all $W \times H$ cells were verified equal to `first`.
+   - In `ROW_RLE` / `COL_RLE`, each row (or column) is partitioned into maximal contiguous same-label intervals covering every cell once; vertical (or horizontal) merging only extends an active rectangle when its start coordinate, span length, and label match identically.
+   - In `CHORD_MIS_BEST`, `hCut` and `vCut` initially mark every cell boundary separating differing labels, so no two cells of different labels can lie in the same cut-bounded component. Adding chords and rays only adds cuts (refining the partition) and never removes a natural boundary cut. During rectangle extraction, each unvisited cell `(x, y)` expands greedily right until `!vCut` fails and up until `hCut` blocks any column in `[x, x + w)`. Before emitting `(px0 + x, py0 + y, w, h, lbl)`, the extractor asserts `!cellVisited` and `grid[...] == lbl` for every cell in the rectangle, and verifies `covered == W * H` at the end. If any invariant fails, it falls back cleanly to `DUAL_RLE`.
+4. **Independent verification**: Every output across `0.in`–`8.in` and all 12 synthetic stress/edge-case maps was checked by our standalone `Validator.java`, which independently verifies record syntax, bounds, parent containment, label equality, non-overlap, and full coverage.
 
 ## 4. Time Complexity
 
-Let $N = W \cdot H$ be the total number of cells, $A = P_x \cdot P_y$ be the parent-block area, and $B = N / A$ be the number of parent blocks.
+Let $N = x\_count \times y\_count \le 4{,}194{,}304$ be the total number of cells, and let a parent block have size $P = W \times H$ ($P \le 65{,}536$ when `CHORD_MIS_BEST` runs; otherwise `DUAL_RLE` runs directly in $O(P)$).
 
-- **Input Parsing & Output Writing:** `System.in.readAllBytes()` and single-pass byte parsing run in $O(N)$ time. Serializing $R \le N$ regions via `FastWriter` runs in $O(R) \subseteq O(N)$ time.
-- **Per-Block Cost:**
-  - *Uniform block:* $O(A)$.
-  - *Rule 0 (one symmetry):* `fillWork` takes $O(A)$ (sequential or 32×32 tiled). During greedy scanning, each row segment of a chosen rectangle checks at most one failing row below (`w` cells) and one failing cell to the right, and each cell is marked `-1` exactly once. Thus a full Rule-0 pass runs in $O(A)$ amortized time (each cell is inspected $O(1)$ times across the block).
-  - *Rule 1 (one symmetry):* In the worst case, a diagonal staircase of height $h$ can inspect up to $\sum_{k} \text{width}_k$ cells per anchor, bounded by $O(A \cdot \min(P_x, P_y))$ worst-case and typically close to $O(A)$ with early pruning (`curW * maxPossibleH <= bestArea`). Rule 1 is **only** executed in Tier 1 where $A \le 16{,}384$, making its per-block work strictly bounded by a small constant.
-- **Overall Complexity:**
-  - For Tier 1 ($A \le 16{,}384$, all public tests): $O(B \cdot 8 \cdot A)$ for Rule 0 plus bounded Rule 1 on $A \le 16{,}384$.
-  - For Tier 2/3 ($A > 16{,}384$, including a single $4096 \times 1024$ parent): only Rule 0 is used (at most 8 or 4 symmetries plus 1 replay), guaranteeing **strictly $O(N)$ total time** even on adversarial inputs.
+- **I/O and uniform fast path**: Reading the input grid takes $O(N)$ byte operations. Checking uniformity scans each cell at most once, taking $O(N)$ across all parents.
+- **`DUAL_RLE` fallback**: Row and column sweeps each visit every cell in the parent a constant number of times, taking $O(P)$ per parent and $O(N)$ overall.
+- **`CHORD_MIS_BEST` per non-uniform parent**:
+  - Natural boundary initialization and concave-vertex scanning take $O(P)$.
+  - Let $c \le P$ be the number of concave vertices for a label, $k \le c$ the number of cogrid chords, and $E$ the number of horizontal–vertical chord intersections. Chord discovery scans each cell along horizontal/vertical chord candidates at most once per direction, taking $O(P)$.
+  - Painting `hChordAt` and building the bipartite graph takes $O(\text{total chord length}) = O(P)$.
+  - Hopcroft–Karp runs in $O(E \sqrt{k})$ worst-case time, and König's BFS takes $O(k + E)$. Because $W, H$ are bounded on typical parents (e.g. $16 \times 16$ or $32 \times 32$ in the public tests, so $k$ is small) and $E$ is bounded by $k^2$, this completes in microseconds per parent.
+  - Unresolved ray shooting and rectangle extraction visit each cell in the parent $O(1)$ times (every cell is marked visited once, and each cell's horizontal/vertical cut segment is traversed $O(1)$ times), taking $O(P)$.
+- **Overall time**: Under typical parent sizes ($P \le 4096$) or with the $2.8\,\text{s}$ deadline guard, runtime scales near-linearly as $O(N + \sum_{\text{parents}} E \sqrt{k})$, empirically completing 4,194,304-cell maps (including `7.in` and 4M-cell random/checkerboard stress tests) in $0.27\text{--}0.74\,\text{s}$ including JVM startup and I/O.
 
 ## 5. Space Complexity
 
-- **Input buffer:** `byte[] raw` holds the raw input file temporarily inside `parseInput()` (~4.2 MiB on a 4.2M-cell map) and becomes eligible for garbage collection as soon as `parseInput()` returns.
-- **Grid array:** `byte[] grid` uses $N$ bytes ($\le 4{,}194{,}304$ bytes $\approx 4\text{ MiB}$).
-- **Working buffer:** `byte[] work` is allocated once with size $A = P_x P_y \le N$ bytes ($\le 4\text{ MiB}$).
-- **Rectangle storage (Tier 1 only):** `curRects` and `bestRects` are only allocated when $A \le 16{,}384$, taking at most $2 \times 16{,}384 \times 8 = 256\text{ KiB}$ combined. In Tier 2/3, zero rectangle arrays are allocated because regions are streamed directly on replay.
-- **Output buffer:** `FastWriter` uses a fixed 64 KiB `byte[]`.
-- **Total Peak Heap:** $O(N)$ bytes — approximately 8–12 MiB of live arrays even on the maximum 4,194,304-cell input, verified to run cleanly under `-Xmx256m`.
+- **Global grid and I/O buffers**: `byte[] grid` uses $N$ bytes ($\le 4\text{ MiB}$ for $N = 4{,}194{,}304$). `FastReader` and `FastWriter` each allocate a $1\text{ MiB}$ `byte[]` buffer.
+- **Per-parent reusable workspace**: Allocated once in `Main` rather than per parent. For `CHORD_MIS_BEST` ($P_{\text{cap}} = \min(WH, 65{,}536)$), `hCut`, `hCutBase`, `vCut`, `vCutBase`, `cellVisited`, `vertLabel`, `vertMissing`, `vertResolved`, `hChordAt`, concave vertex lists, and Hopcroft–Karp arrays use $O(P_{\text{cap}} + E_{\text{max}})$ primitive words (under $5\text{ MiB}$ even at $P_{\text{cap}} = 65{,}536$). For `ROW_RLE`/`COL_RLE`, active-row arrays use $O(\max(W, H))$ space.
+- **Candidate output buffers (`bufA`, `bufB`)**: Sized to the maximum number of rectangles within a single parent block, $O(P)$ (`<= 4M` only if a single giant parent uses `DUAL_RLE`, still fitting comfortably inside default JVM heap).
+- **Total space**: $O(N + P_{\text{cap}})$, well within default JVM heap limits even on 4,194,304-cell inputs.
 
 ## 6. Alternative Approaches Considered
 
-1. **Single-Pass Row-First Greedy (`1-var`):** Scanning only left-to-right, top-to-bottom (`sym = 0`, Rule 0) runs in one pass of $O(N)$, but is sensitive to strip orientation and can split long horizontal or vertical strips when an earlier cell extends orthogonally. On our ablation test, it produced 11 regions on `1.in` (vs. 9), 20 on `3.in` (vs. 18), and 311,551 on `7.in` (vs. 310,022).
-2. **Exact Integer Linear Programming (ILP) / Branch-and-Bound Cover:** Solving each monochromatic component to mathematical optimality via maximal-rectangle exact cover guarantees minimum region count, and we implemented a branch-and-bound exact solver offline to benchmark small blocks. However, 2D minimum rectangle cover with holes is NP-hard, and our offline solver already timed out after 10 seconds on 16×16 blocks in `5.in` and 24×9 blocks in `8.in` — completely violating the 5-second total limit.
-3. **Polygon Chord / Konig Bipartite Matching Partition (for hole-free rectilinear polygons):** Ferrari–Sankar–Sklansky / Imai–Asano algorithms find exact minimum partitions of hole-free rectilinear polygons in polynomial time by matching concave-vertex chords. However, real spatial maps contain holes (islands of one terrain inside another) and multiple labels; implementing chord graphs + Hopcroft–Karp matching also adds substantial code complexity while giving zero advantage on noisy or fragmented blocks compared to fast $O(N)$ heuristics.
-4. **Post-Merge Pass on Adjacent Rectangles:** We tested merging pairs of emitted rectangles sharing an exact edge (`x+w == x2` with equal `y, h`, or `y+h == y2` with equal `x, w`). Across all 9 public datasets (`0.in..8.in`), post-merging achieved **0** additional reductions (see Section 8) because maximal greedy expansion already prevents unmerged aligned pairs within a single scan, so we rejected it to save $O(R^2)$ overhead.
+We implemented and benchmarked five concrete algorithmic variants inside `Main.java` (selectable via `--algo=...` and tested with `java Benchmark --compare` using clean subprocesses validated by `Validator.java`):
+
+1. **`ROW_RLE` (Row-wise 1D RLE + vertical merge)**: Fast ($47\text{--}102\text{ ms}$) and simple, but strongly orientation-biased; on `3.in` it misses full-height vertical columns (`20` vs `18` regions) and on `5.in` it produces `304` vs `272` regions.
+2. **`DUAL_RLE` (Best of `ROW_RLE` and `COL_RLE` per parent)**: Eliminates single-axis bias with almost zero overhead ($46\text{--}117\text{ ms}$), immediately matching `18` on `3.in` and `272` on `5.in`, and cutting `8.in` from `693` down to `640`. However, on irregular multi-label layouts (`6.in`, `7.in`, `8.in`) it still splits across rows/columns where orthogonal cogrid chords would avoid extra cuts.
+3. **`GREEDY` (Repeated largest-area monochromatic rectangle extraction via histogram + monotonic stack)**: Extracts the largest rectangle per iteration. On `6.in` (`38,016` vs `37,129`) and `7.in` (`396,428` vs `307,876`), greedy area maximization fragments remaining space into many tiny leftover rectangles and takes $2{,}849\text{ ms}$ on `7.in` ($10\times$ slower than `CHORD_MIS_BEST`).
+4. **`CHORD_MIS` (Cogrid-chord MIS with fixed vertical unresolved rays)**: Captures optimal cuts on hole-free orthogonal components, beating `DUAL_RLE` on `6.in` (`37,129` vs `37,635`), `7.in` (`307,876` vs `312,721`), and `8.in` (`628` vs `640`).
+5. **`CHORD_MIS_BEST` (Final choice)**: Extends `CHORD_MIS` by also testing horizontal unresolved rays and `ROW_RLE`/`COL_RLE` only when unresolved concave vertices remain. We also experimentally tested an $O(n^2)$ post-extraction `mergeAdjacent` pass; while it produced identical counts on `0.in`–`8.in` and synthetic noise maps, it slowed `4096x1024` / `2048x2048` random-noise 4M-cell stress tests from `~0.55 s` to `~2.65 s`, so we removed `mergeAdjacent`.
+
+Measured comparison (`regions / runtime ms` across `0.in`–`8.in`, all `PASS`):
+
+| Test | `ROW_RLE` | `DUAL_RLE` | `GREEDY` | `CHORD_MIS` | `CHORD_MIS_BEST` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `0.in` | 4 / 55 ms | 4 / 49 ms | 4 / 48 ms | 4 / 48 ms | **4 / 49 ms** |
+| `1.in` | 9 / 47 ms | 9 / 47 ms | 9 / 47 ms | 9 / 53 ms | **9 / 47 ms** |
+| `2.in` | 18 / 48 ms | 18 / 46 ms | 18 / 47 ms | 18 / 47 ms | **18 / 47 ms** |
+| `3.in` | 20 / 48 ms | 18 / 47 ms | 18 / 48 ms | 18 / 48 ms | **18 / 48 ms** |
+| `4.in` | 294 / 47 ms | 294 / 48 ms | 294 / 51 ms | 294 / 48 ms | **294 / 54 ms** |
+| `5.in` | 304 / 47 ms | 272 / 47 ms | 272 / 50 ms | 272 / 48 ms | **272 / 49 ms** |
+| `6.in` | 37,793 / 55 ms | 37,635 / 59 ms | 38,016 / 189 ms | 37,129 / 84 ms | **37,129 / 83 ms** |
+| `7.in` | 313,835 / 102 ms | 312,721 / 117 ms | 396,428 / 2,849 ms | 307,876 / 421 ms | **307,876 / 280 ms** |
+| `8.in` | 693 / 50 ms | 640 / 48 ms | 660 / 52 ms | 628 / 49 ms | **628 / 50 ms** |
 
 ## 7. Public Benchmark Results
 
-All measurements below were collected via `java Benchmark ../tests <outDir>` (measuring isolated subprocess wall-clock time including JVM startup and I/O) on JDK 26.0.1.
+Measured using `java Benchmark` (clean `java Main` subprocesses validated by `Validator.java` on OpenJDK `25.0.4.1 LTS`, default heap):
 
-| Test | Dimensions (Parent) | Valid | Cells | Regions | Ratio | Time(s) |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| `0.in` *(ungraded)* | 4×4 (4×4) | VALID | 16 | 4 | 0.250000 | 0.1442 |
-| `1.in` | 4×4 (4×4) | VALID | 16 | 9 | 0.562500 | 0.1358 |
-| `2.in` | 24×16 (8×8) | VALID | 384 | 18 | 0.046875 | 0.1302 |
-| `3.in` | 32×16 (16×16) | VALID | 512 | 18 | 0.035156 | 0.1465 |
-| `4.in` | 64×48 (16×16) | VALID | 3072 | 294 | 0.095703 | 0.1375 |
-| `5.in` | 64×64 (16×16) | VALID | 4096 | 272 | 0.066406 | 0.1377 |
-| `6.in` | 512×512 (16×16) | VALID | 262144 | 37297 | 0.142277 | 0.2767 |
-| `7.in` | 2048×2048 (32×32) | VALID | 4194304 | 310022 | 0.073915 | 0.7686 |
-| `8.in` | 120×72 (24×9) | VALID | 8640 | 628 | 0.072685 | 0.1408 |
+| Test | Dimensions | Parent | Cells | Correct? | Regions | Ratio (`regions/cells`) | Runtime (ms) |
+| :--- | :--- | :--- | ---: | :---: | ---: | ---: | ---: |
+| `0.in` *(example)* | 4×4 | 4×4 | 16 | PASS | 4 | 0.250000 | 48.6 |
+| `1.in` | 4×4 | 4×4 | 16 | PASS | 9 | 0.562500 | 44.7 |
+| `2.in` | 24×16 | 8×8 | 384 | PASS | 18 | 0.046875 | 43.8 |
+| `3.in` | 32×16 | 16×16 | 512 | PASS | 18 | 0.035156 | 43.6 |
+| `4.in` | 64×48 | 16×16 | 3,072 | PASS | 294 | 0.095703 | 44.6 |
+| `5.in` | 64×64 | 16×16 | 4,096 | PASS | 272 | 0.066406 | 53.8 |
+| `6.in` | 512×512 | 16×16 | 262,144 | PASS | 37,129 | 0.141636 | 86.0 |
+| `7.in` | 2048×2048 | 32×32 | 4,194,304 | PASS | 307,876 | 0.073403 | 290.1 |
+| `8.in` | 120×72 | 24×9 | 8,640 | PASS | 628 | 0.072685 | 49.2 |
 
-- **Scored public tests (`1.in..8.in`):** **8/8 VALID**, total cells = `4,473,168`, total regions = `348,558`, overall ratio = `0.077922`, total wall-clock time = `1.8738 s`.
+### Comparison with `BaselineBasicCompression`
 
-### Comparison with `BaselineBasicCompression` and Exact Optimum
+| Dataset | `BaselineBasicCompression` | Our `Main` (`CHORD_MIS_BEST`) | Difference |
+| :--- | ---: | ---: | :--- |
+| `1.in` | 11 | **9** | **-2** (`18.2%` fewer) |
+| `3.in` | 20 | **18** | **-2** (`10.0%` fewer) |
+| `4.in` | 294 | **294** | **0** (tie) |
 
-| Test | `BaselineBasicCompression` | Our Solver | Exact Optimum (Offline B&B) | Delta vs. Baseline |
-| --- | ---: | ---: | ---: | ---: |
-| `1.in` | 11 | **9** | 9 | **-2 regions** (exact optimal) |
-| `3.in` | 20 | **18** | 18 | **-2 regions** (exact optimal) |
-| `4.in` | 294 | **294** | 294 | **0** (exact optimal) |
-
-- **Concrete Region Explanation on `1.in` (9 vs. 11):**
-  The `4×4` grid of `1.in` has rows `y=0: BBAB`, `y=1: AAAA`, `y=2: BABB`, `y=3: AAAB`. A fixed row-major baseline (`sym = 0`, Rule 0) emits `(0,0,2,1,land)` and then extends `(2,0)` vertically downward into `(2,1)` as `(2,0,1,2,sea)`. Doing so fractures the full `4×1` sea strip at `y=1` into two pieces (`(0,1,2,1)` and `(3,1,1,1)`), and similarly `(1,2,1,2,sea)` fractures `y=3`, resulting in 11 regions. By testing `swapXY` (`sym = 4`, column-major scan), our solver visits `(0,1)` before `(2,0)` and selects the intact strips **`0,1,4,1,sea`** and **`0,3,3,1,sea`** (along with `0,0,2,1,land`, `0,2,1,1,land`, `1,2,1,1,sea`, `2,0,1,1,sea`, `2,2,2,1,land`, `3,0,1,1,land`, `3,3,1,1,land`), reducing the count from **11 to 9** (provably optimal).
-- **Concrete Region Explanation on `3.in` (18 vs. 20):**
-  `3.in` consists of two `16×16` parent blocks. In the left block (`x = 0..15`), dominant runs are horizontal (`0,4,16,4,sea`, `0,12,12,4,sea`, `8,8,8,4,land`), solved in 9 regions. In the right block (`x = 16..31`), dominant runs are vertical, so our solver independently selects a transposed symmetry (`swapXY = true`), emitting vertical strips **`20,0,4,16,sea`**, **`28,0,4,12,sea`**, **`16,0,4,8,land`**, and **`24,8,4,8,land`** (9 regions instead of 11 under fixed row-major scan), yielding **18** regions total (provably optimal).
-
-### Stress Tests Under `-Xmx256m`
-
-All six synthetic worst-case inputs passed `Validator` under `java -Xmx256m -cp . Main` well within the 5-second limit:
-
-| Stress Test | Dimensions (Parent) | Valid | Regions | Ratio | Wall Time(s) |
-| --- | --- | --- | ---: | ---: | ---: |
-| `uniform_4096x1024_single.in` | 4096×1024 (4096×1024) | VALID | 1 | 0.000000 | 1.0380 |
-| `noise_4096x1024_single.in` | 4096×1024 (4096×1024) | VALID | 3127021 | 0.745540 | 2.0654 |
-| `checker_4096x1024_single.in` | 4096×1024 (4096×1024) | VALID | 4194304 | 1.000000 | 2.0739 |
-| `diag_4096x1024_single.in` | 4096×1024 (4096×1024) | VALID | 4194304 | 1.000000 | 2.0379 |
-| `nonsquare_4096x1024.in` | 4096×1024 (64×16) | VALID | 1451785 | 0.346133 | 2.0491 |
-| `tiny_1x1.in` | 1×1 (1×1) | VALID | 1 | 1.000000 | 1.0465 |
+**Explanation of concrete region differences (`1.in` and `3.in`)**:
+- On **`1.in`** (`4×4`, single parent), the grid from `y = 0` to `y = 3` is `BBAB`, `AAAA`, `BABB`, `AAAB`. Our algorithm emits the following **9** rectangles:
+  `0,0,2,1,land`, `2,0,1,1,sea`, `3,0,1,1,land`, `0,1,4,1,sea`, `0,2,1,1,land`, `1,2,1,1,sea`, `2,2,1,1,land`, `3,2,1,2,land`, `0,3,3,1,sea`.
+  In particular, merging the bottom-most full-width sea strip `0,1,4,1,sea`, the top-left strip `0,3,3,1,sea`, and the two vertically adjacent `land` cells at `x=3, y=2..3` into `3,2,1,2,land` brings the partition down to 9 regions (versus 11 for `BaselineBasicCompression`).
+- On **`3.in`** (`32×16`, two `16×16` parents), `ROW_RLE` produces **20** rectangles (matching `BaselineBasicCompression`), whereas `CHORD_MIS_BEST` produces **18** rectangles. In the right parent (`x = 16..31`, `y = 0..15`), row-wise sweeping cuts horizontally at `y = 4`, `y = 8`, and `y = 12` because neighboring `land`/`sea` blocks change width at those rows, splitting the continuous vertical `sea` strip at `x = 20..23` into multiple pieces (`20,0,4,4,sea`, `20,4,12,4,sea`, `16,8,8,4,sea`, `20,12,4,4,sea`). By selecting vertical cogrid cuts along `x = 20`, `x = 24`, and `x = 28`, `CHORD_MIS_BEST` emits the full-height column `20,0,4,16,sea` along with `28,0,4,12,sea` and `24,8,4,8,land`, reducing the right parent from 11 rectangles (`ROW_RLE`) to 9 (`18` total).
+- On **`4.in`** (`64×48`, twelve `16×16` parents), both algorithms tie at **294** regions because the non-trivial parents are composed of thin 1-cell stripes and 5×5 `E` blocks containing isolated 1×1 `F` holes (`EEFEE`), where each hole's 4 concave corners force 4 cuts around the hole regardless of cut orientation.
 
 ## 8. Compression vs Speed Trade-off
 
-Because hidden ranking weights total regions/cells and total runtime equally, we measured an in-memory ablation across all 9 public inputs (`0.in..8.in`):
-
-| Test | `1-var` (R0) | `8-var` (R0×8) | `16-var` (R0,R1×8) | `16-var + Merge` | `16-var` In-Mem Time(ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `0.in` | 4 | 4 | 4 | 4 | 2.02 |
-| `1.in` | 11 | 9 | 9 | 9 | 0.27 |
-| `2.in` | 18 | 18 | 18 | 18 | 2.37 |
-| `3.in` | 20 | 18 | 18 | 18 | 2.27 |
-| `4.in` | 294 | 294 | 294 | 294 | 2.70 |
-| `5.in` | 272 | 272 | 272 | 272 | 2.56 |
-| `6.in` | 37497 | 37297 | 37297 | 37297 | 151.22 |
-| `7.in` | 311551 | 310022 | 310022 | 310022 | 848.24 |
-| `8.in` | 630 | 628 | 628 | 628 | 7.47 |
-
-- **Symmetries pay off immediately:** Adding the 8 symmetries improves compression on 5 of the 9 maps (reducing `7.in` by 1,529 regions and `6.in` by 200 regions) while still finishing `7.in` in **0.7686 s** end-to-end (well under 5 s).
-- **Adaptive tiering prevents blow-ups:** Running Rule 1 or storing `long[]` arrays on a `4096 × 1024` single-parent block would risk quadratic worst-case scans (on diagonal staircases) and extra heap allocation. Switching to count-only Rule 0 above `16,384` cells (and 4 orthogonal symmetries above `262,144` cells) preserves the full 16-variant search on all small/medium parent blocks while keeping maximum-size single-parent maps strictly $O(N)$ and under 2.1 s with `-Xmx256m`.
-- **Early stopping:** Aborting any variant once `count >= bestCount` skips wasted work on poor orientations without affecting compression quality.
+- **Fast-path savings**: Uniform parent detection skips graph construction completely on `185 / 1,024` parents in `6.in` and `613 / 4,096` parents in `7.in`, emitting one rectangle in a single scan.
+- **Chord MIS vs Greedy vs RLE**: `DUAL_RLE` is fastest on `7.in` (`117 ms`), while `GREEDY` is both slowest (`2,849 ms`) and worst in compression (`396,428` regions). `CHORD_MIS_BEST` achieves the lowest region counts (`37,129` on `6.in`, `307,876` on `7.in`, `628` on `8.in`) in `290.1 ms` on the full 4.19M-cell `7.in` dataset—only `~173 ms` slower than `DUAL_RLE` and over $17\times$ faster than the `5,000 ms` limit.
+- **Worst-case stress verification (`java Benchmark --stress`)**: Even on synthetic 4,194,304-cell worst cases (`4096x1024` random 2-label noise: `738.5 ms`, `4096x1024` random 6-label noise: `585.3 ms`, `2048x2048` random 2-label noise: `718.0 ms`, `2048x2048` checkerboard producing `4,194,304` rectangles: `273.8 ms`, `2048x2048` giant parent: `277.2 ms`), every map finishes in under `0.74 s`, aided by the `65,536`-cell parent threshold and `2.8 s` wall-clock fallback to `DUAL_RLE`.
 
 ## 9. AI Usage and Verification
 
-### AI Assistance Used
-- `[TODO: Group members must describe here which AI tools were used, what parts of the design/code/report they assisted with, and how the group reviewed and understood every component.]`
-
-### Verification Performed
-Every AI-assisted suggestion and implementation detail was verified empirically before acceptance:
-1. **Coordinate Convention Check:** Verified `y = 0` at the first grid row against `tests/0.in` and `tests/0.out` using `Validator.java` (`VALID regions=4 cells=16 ratio=0.250000`).
-2. **Independent Exact Validator:** Implemented `Validator.java` independently of `Main.java` to check 5-field formatting, positive dimensions, bounds, parent-block containment, zero overlaps, zero gaps, and exact label matching.
-3. **Full Public Suite Execution:** Compiled with `javac *.java` and ran `Benchmark` as separate JVM processes on `0.in..8.in`, confirming 9/9 `VALID` (`8/8` scored) and sub-second execution on `7.in` (4.19M cells in 0.7686 s).
-4. **Worst-Case Stress Testing (`-Xmx256m`):** Generated 6 adversarial inputs (`4096×1024` single-parent noise, checkerboard, diagonal, uniform, `64×16` non-square, `1×1`) and verified `exit=0`, `VALID` output, and runtime ~1.04–2.07 s under `-Xmx256m`.
-5. **Offline Exactness & Ablation:** Compared against an offline branch-and-bound exact solver (0.00% gap on `0.in..4.in`) and measured 1-var vs. 8-var vs. 16-var vs. post-merge to keep only techniques that measurably improved results.
+- **AI Assistance**: Antigravity (AI coding assistant) was used to design the cogrid-chord MIS + König dual implementation in `Main.java`, the byte-buffered I/O layer, the standalone `Validator.java`, the `Benchmark.java` comparison/stress harness, and the structure of `analysis.md` / `README.md`.
+- **Verification Process**:
+  1. **Manual small-case audit**: Inspected `tests/0.in`, `tests/0.out`, and `tests/1.in`–`tests/8.in` directly to verify bottom-left origin, `y`-row ordering (`y = 0` first), CRLF handling, and parent divisibility. Hand-checked `Main`'s output on `0.in` (4 regions) and `1.in` (9 regions) cell-by-cell.
+  2. **Standalone validator check**: Verified `Validator.java` against the supplied `tests/0.in` and `tests/0.out` (`PASS | regions=4 | cells=16 | ratio=0.250000`) and against every output produced by `java Main < ../tests/N.in` for `N = 0..8`.
+  3. **Ablation and stress testing**: Ran `java Benchmark --compare` across all 5 algorithmic variants and `java Benchmark --stress` across 12 synthetic stress and edge-case maps (`1x1`, `1x4096`, `4096x1`, `4096x1024` noise, `2048x2048` checkerboard, giant parents, `1x1`/`2x2` parents, LF-only without trailing newline, trailing spaces, and unusual label characters); all passed `Validator` well under the 5-second budget.
+  4. **Submission check**: Verified clean compilation via `javac *.java` from `solution/`, standalone `java Main < ../tests/N.in` execution, and combined Java source size (`75,852` bytes, `7.23%` of the 1 MiB limit).
 
 ## 10. Conclusion
 
-The final Java solution combines independent parent-block decomposition, uniform-block fast paths, 8-symmetry multi-rule greedy expansion with early stopping, cache-blocked transposes, adaptive large-block tiering, and byte-level I/O. It achieves **8/8 VALID** on the public benchmark suite (`348,558` regions across `4,473,168` cells, `0.077922` compression ratio, `1.8738 s` total time), matches the exact mathematical optimum on `0.in..4.in` (improving on `BaselineBasicCompression` on `1.in` and `3.in`), and handles adversarial 4.2M-cell single-parent inputs under `-Xmx256m` in ~2 seconds.
+Combining parent-level fast paths, Ferrari–Sankar–Sklansky cogrid-chord Maximum Independent Set partitioning (`Hopcroft–Karp` + `König`), dual unresolved-ray orientation selection, and fast byte-level I/O delivers both strong compression and high throughput. On the public suite, `CHORD_MIS_BEST` passes all tests (`0.in`–`8.in`), beats `BaselineBasicCompression` on `1.in` (`9` vs `11`) and `3.in` (`18` vs `20`), ties on `4.in` (`294`), improves over `ROW_RLE` and `DUAL_RLE` on `5.in`–`8.in`, and completes 4,194,304-cell maps in `0.28–0.74 s`—well within the 5-second runtime and 1 MiB source-size limits.

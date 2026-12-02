@@ -1,267 +1,488 @@
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Validates that a Spatial Block Compression output file is an exact,
- * non-overlapping, in-bounds, parent-respecting partition of the input 2D map.
+ * Standalone validator for the CSE201 Spatial Block Compression Challenge.
  *
- * Usage: java Validator <input> <output>
+ * Checks:
+ *  1. Well-formed 5-field records: x,y,width,height,label
+ *  2. Positive dimensions and map bounds containment
+ *  3. Single parent-region containment (no crossing parent boundaries)
+ *  4. Exact label preservation against the input grid
+ *  5. Disjointness (no overlapping rectangles)
+ *  6. Completeness (every cell covered exactly once)
+ *
+ * Uses flat byte[] arrays and byte-buffered I/O to validate 4,194,304-cell maps
+ * quickly with minimal heap allocation.
  */
 public class Validator {
 
-    /** Validation result returned to both CLI and Benchmark. */
-    public static final class Result {
-        public final boolean valid;
-        public final String error;
-        public final long cells;
-        public final int regions;
-        public final double ratio;
+    private static final int IO_BUFFER_SIZE = 1 << 20; // 1 MiB
 
-        public Result(boolean valid, String error, long cells, int regions, double ratio) {
-            this.valid = valid;
-            this.error = error;
-            this.cells = cells;
-            this.regions = regions;
-            this.ratio = ratio;
-        }
-    }
-
-    /** Parsed input model representation for validation. */
-    private static final class MapModel {
+    /** Parsed input map representation. */
+    static final class GridMap {
         final int xCount;
         final int yCount;
         final int parentX;
         final int parentY;
         final String[] idToLabel;
-        final byte[] grid; // row-major: y * xCount + x, value = label id 0..5
+        final Map<String, Integer> labelToId;
+        final byte[] grid; // row-major: idx = y * xCount + x (y=0 is bottom row)
 
-        MapModel(int xCount, int yCount, int parentX, int parentY, String[] idToLabel, byte[] grid) {
+        GridMap(int xCount, int yCount, int parentX, int parentY,
+                String[] idToLabel, Map<String, Integer> labelToId, byte[] grid) {
             this.xCount = xCount;
             this.yCount = yCount;
             this.parentX = parentX;
             this.parentY = parentY;
             this.idToLabel = idToLabel;
+            this.labelToId = labelToId;
             this.grid = grid;
         }
     }
 
-    public static void main(String[] args) {
-        if (args.length != 2) {
-            System.out.println("INVALID: Usage: java Validator <input> <output>");
-            System.exit(1);
-        }
-        Result res = validate(Path.of(args[0]), Path.of(args[1]));
-        if (res.valid) {
-            System.out.printf(Locale.ROOT,
-                    "VALID regions=%d cells=%d ratio=%.6f%n",
-                    res.regions, res.cells, res.ratio);
-            System.exit(0);
-        } else {
-            System.out.println("INVALID: " + res.error);
-            System.exit(1);
+    /** Validation result returned to CLI or Benchmark. */
+    public static final class Result {
+        public final boolean passed;
+        public final long regions;
+        public final long cells;
+        public final double ratio;
+        public final String failureDetail;
+
+        Result(boolean passed, long regions, long cells, String failureDetail) {
+            this.passed = passed;
+            this.regions = regions;
+            this.cells = cells;
+            this.ratio = cells > 0 ? (double) regions / (double) cells : 0.0;
+            this.failureDetail = failureDetail;
         }
     }
 
-    /** Validates outputPath against inputPath without exiting the JVM. */
-    public static Result validate(Path inputPath, Path outputPath) {
-        MapModel model;
-        try {
-            model = parseInput(inputPath);
-        } catch (Exception e) {
-            return new Result(false, "Failed to parse input: " + e.getMessage(), 0, 0, 0.0);
+    /** Lightweight buffered byte reader supporting LF, CRLF, and missing final newline. */
+    private static final class FastLineReader {
+        private final InputStream in;
+        private final byte[] buf = new byte[IO_BUFFER_SIZE];
+        private int pos = 0;
+        private int len = 0;
+        private byte[] lineBuf = new byte[8192];
+
+        FastLineReader(InputStream in) {
+            this.in = in;
         }
 
-        long totalCells = (long) model.xCount * model.yCount;
-        if (totalCells > Integer.MAX_VALUE) {
-            return new Result(false, "Map too large: " + totalCells, totalCells, 0, 0.0);
+        private int readByte() throws IOException {
+            if (pos >= len) {
+                len = in.read(buf);
+                pos = 0;
+                if (len <= 0) {
+                    return -1;
+                }
+            }
+            return buf[pos++] & 0xFF;
         }
 
-        boolean[] covered = new boolean[(int) totalCells];
-        long coveredCount = 0;
-        int regions = 0;
-
-        try (BufferedReader br = Files.newBufferedReader(outputPath, StandardCharsets.UTF_8)) {
-            String line;
-            int lineNum = 0;
-            while ((line = br.readLine()) != null) {
-                lineNum++;
-                if (line.isEmpty()) {
-                    return new Result(false, "Empty line at output line " + lineNum,
-                            totalCells, regions, 0.0);
-                }
-                String[] parts = line.split(",", -1);
-                if (parts.length != 5) {
-                    return new Result(false,
-                            "Line " + lineNum + " expected 5 fields, got " + parts.length,
-                            totalCells, regions, 0.0);
-                }
-
-                int x, y, w, h;
-                try {
-                    x = Integer.parseInt(parts[0].trim());
-                    y = Integer.parseInt(parts[1].trim());
-                    w = Integer.parseInt(parts[2].trim());
-                    h = Integer.parseInt(parts[3].trim());
-                } catch (NumberFormatException nfe) {
-                    return new Result(false,
-                            "Line " + lineNum + " invalid integer coordinate/size",
-                            totalCells, regions, 0.0);
-                }
-                String label = parts[4];
-
-                if (w <= 0 || h <= 0) {
-                    return new Result(false,
-                            "Line " + lineNum + " non-positive dimensions: " + w + "x" + h,
-                            totalCells, regions, 0.0);
-                }
-                if (x < 0 || y < 0 || (long) x + w > model.xCount || (long) y + h > model.yCount) {
-                    return new Result(false,
-                            "Line " + lineNum + " out of model bounds: (" + x + "," + y + "," + w + "," + h + ")",
-                            totalCells, regions, 0.0);
-                }
-                // Check that the rectangle lies inside a single parent block.
-                int px1 = x / model.parentX;
-                int px2 = (x + w - 1) / model.parentX;
-                int py1 = y / model.parentY;
-                int py2 = (y + h - 1) / model.parentY;
-                if (px1 != px2 || py1 != py2) {
-                    return new Result(false,
-                            "Line " + lineNum + " crosses parent block boundary: (" + x + "," + y + "," + w + "," + h + ")",
-                            totalCells, regions, 0.0);
-                }
-
-                // Cover all cells in [x, x+w-1] x [y, y+h-1] and check overlaps & labels.
-                for (int cy = y; cy < y + h; cy++) {
-                    int rowOffset = cy * model.xCount;
-                    for (int cx = x; cx < x + w; cx++) {
-                        int idx = rowOffset + cx;
-                        if (covered[idx]) {
-                            return new Result(false,
-                                    "Overlap at cell (" + cx + "," + cy + ") on output line " + lineNum,
-                                    totalCells, regions, 0.0);
+        /** Reads next line stripped of trailing '\r', or null at EOF. */
+        String nextLine() throws IOException {
+            int count = 0;
+            while (true) {
+                if (pos >= len) {
+                    len = in.read(buf);
+                    pos = 0;
+                    if (len <= 0) {
+                        if (count == 0) {
+                            return null;
                         }
-                        String expectedLabel = model.idToLabel[model.grid[idx]];
-                        if (!expectedLabel.equals(label)) {
-                            return new Result(false,
-                                    "Label mismatch at cell (" + cx + "," + cy + ") on output line " + lineNum
-                                            + ": expected '" + expectedLabel + "', got '" + label + "'",
-                                    totalCells, regions, 0.0);
-                        }
-                        covered[idx] = true;
-                        coveredCount++;
+                        break;
                     }
                 }
-                regions++;
+                int start = pos;
+                while (pos < len && buf[pos] != '\n') {
+                    pos++;
+                }
+                int chunk = pos - start;
+                if (count + chunk > lineBuf.length) {
+                    lineBuf = Arrays.copyOf(lineBuf, Math.max(lineBuf.length * 2, count + chunk));
+                }
+                System.arraycopy(buf, start, lineBuf, count, chunk);
+                count += chunk;
+                if (pos < len && buf[pos] == '\n') {
+                    pos++; // consume '\n'
+                    break;
+                }
             }
-        } catch (IOException e) {
-            return new Result(false, "Failed to read output: " + e.getMessage(),
-                    totalCells, regions, 0.0);
+            if (count > 0 && lineBuf[count - 1] == '\r') {
+                count--;
+            }
+            return new String(lineBuf, 0, count, StandardCharsets.UTF_8);
         }
 
-        if (coveredCount != totalCells) {
-            // Find first uncovered cell for a helpful error message.
-            for (int cy = 0; cy < model.yCount; cy++) {
-                int rowOffset = cy * model.xCount;
-                for (int cx = 0; cx < model.xCount; cx++) {
-                    if (!covered[rowOffset + cx]) {
-                        return new Result(false,
-                                "Uncovered cell(s): covered " + coveredCount + "/" + totalCells
-                                        + ", first gap at (" + cx + "," + cy + ")",
-                                totalCells, regions, 0.0);
+        /**
+         * Reads exactly xCount non-CR grid tag bytes directly into grid[offset .. offset + xCount - 1],
+         * tolerating trailing whitespace on the row and missing final newline.
+         */
+        void readGridRow(byte[] tagToId, byte[] grid, int offset, int xCount, int rowIndex) throws IOException {
+            int col = 0;
+            while (true) {
+                int b = readByte();
+                if (b == -1) {
+                    if (col == xCount) {
+                        return;
+                    }
+                    throw new IOException("Unexpected EOF at grid row y=" + rowIndex
+                            + " (read " + col + " of " + xCount + " cells)");
+                }
+                if (b == '\n') {
+                    if (col == xCount) {
+                        return;
+                    }
+                    // Skip leading blank lines only if nothing read yet? No, grid starts immediately after blank line.
+                    throw new IOException("Short grid row at y=" + rowIndex
+                            + " (expected " + xCount + ", got " + col + ")");
+                }
+                if (b == '\r') {
+                    continue;
+                }
+                if (col < xCount) {
+                    byte id = (b < 128) ? tagToId[b] : -1;
+                    if (id < 0) {
+                        throw new IOException("Unknown cell tag '" + (char) b + "' (byte " + b
+                                + ") at cell (" + col + "," + rowIndex + ")");
+                    }
+                    grid[offset + col] = id;
+                    col++;
+                } else {
+                    if (b != ' ' && b != '\t') {
+                        throw new IOException("Extra non-whitespace character '" + (char) b
+                                + "' in grid row y=" + rowIndex);
                     }
                 }
             }
         }
-
-        double ratio = (double) regions / (double) totalCells;
-        return new Result(true, null, totalCells, regions, ratio);
     }
 
-    private static MapModel parseInput(Path inputPath) throws IOException {
-        try (BufferedReader br = Files.newBufferedReader(inputPath, StandardCharsets.UTF_8)) {
-            String header = br.readLine();
+    static GridMap parseInput(Path inputPath) throws IOException {
+        try (InputStream fis = new BufferedInputStream(Files.newInputStream(inputPath), IO_BUFFER_SIZE)) {
+            FastLineReader reader = new FastLineReader(fis);
+            String header = reader.nextLine();
             if (header == null) {
-                throw new IllegalArgumentException("Missing header line");
+                throw new IOException("Empty input file");
             }
-            String[] hParts = header.trim().split(",");
-            if (hParts.length != 6) {
-                throw new IllegalArgumentException("Expected 6 header values, got " + hParts.length);
+            String[] hdrParts = header.trim().split(",");
+            if (hdrParts.length != 6) {
+                throw new IOException("Invalid header line: " + header);
             }
-            int xCount = Integer.parseInt(hParts[0].trim());
-            int yCount = Integer.parseInt(hParts[1].trim());
-            int zCount = Integer.parseInt(hParts[2].trim());
-            int parentX = Integer.parseInt(hParts[3].trim());
-            int parentY = Integer.parseInt(hParts[4].trim());
-            int parentZ = Integer.parseInt(hParts[5].trim());
+            int xCount = Integer.parseInt(hdrParts[0].trim());
+            int yCount = Integer.parseInt(hdrParts[1].trim());
+            int zCount = Integer.parseInt(hdrParts[2].trim());
+            int parentX = Integer.parseInt(hdrParts[3].trim());
+            int parentY = Integer.parseInt(hdrParts[4].trim());
+            int parentZ = Integer.parseInt(hdrParts[5].trim());
 
             if (zCount != 1 || parentZ != 1) {
-                throw new IllegalArgumentException("Expected 2D input (z=1, parent_z=1)");
+                throw new IOException("Only 2D inputs (z_count=1, parent_z=1) are supported");
             }
             if (xCount <= 0 || yCount <= 0 || parentX <= 0 || parentY <= 0
                     || xCount % parentX != 0 || yCount % parentY != 0) {
-                throw new IllegalArgumentException("Invalid dimensions or parent sizes");
+                throw new IOException("Invalid dimensions or parent divisors: " + header);
             }
 
-            int[] charToId = new int[128];
-            Arrays.fill(charToId, -1);
-            String[] labels = new String[16];
-            int labelCount = 0;
+            byte[] tagToId = new byte[128];
+            Arrays.fill(tagToId, (byte) -1);
+            String[] idToLabel = new String[64];
+            Map<String, Integer> labelToId = new HashMap<>();
+            int numLabels = 0;
 
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (line.isEmpty()) {
+            while (true) {
+                String line = reader.nextLine();
+                if (line == null) {
+                    throw new IOException("Unexpected EOF before blank line separating tags and grid");
+                }
+                if (line.trim().isEmpty()) {
                     break;
                 }
                 int comma = line.indexOf(',');
-                if (comma != 1 || comma + 1 >= line.length()) {
-                    throw new IllegalArgumentException("Invalid tag,label line: " + line);
+                if (comma < 0) {
+                    throw new IOException("Malformed tag,label line: " + line);
                 }
-                char tag = line.charAt(0);
-                if (tag >= 128) {
-                    throw new IllegalArgumentException("Non-ASCII tag character: " + tag);
+                String tagStr = line.substring(0, comma).trim();
+                String label = trimTrailingWhitespace(line.substring(comma + 1));
+                if (tagStr.length() != 1 || tagStr.charAt(0) >= 128) {
+                    throw new IOException("Tag must be a single ASCII character: " + tagStr);
                 }
-                String label = line.substring(comma + 1);
-                if (charToId[tag] == -1) {
-                    if (labelCount == labels.length) {
-                        labels = Arrays.copyOf(labels, labels.length * 2);
+                if (label.isEmpty()) {
+                    throw new IOException("Empty label for tag: " + tagStr);
+                }
+                char tagChar = tagStr.charAt(0);
+                Integer existingId = labelToId.get(label);
+                int id;
+                if (existingId != null) {
+                    id = existingId;
+                } else {
+                    if (numLabels >= idToLabel.length) {
+                        idToLabel = Arrays.copyOf(idToLabel, idToLabel.length * 2);
                     }
-                    charToId[tag] = labelCount;
-                    labels[labelCount] = label;
-                    labelCount++;
+                    id = numLabels++;
+                    idToLabel[id] = label;
+                    labelToId.put(label, id);
                 }
+                tagToId[tagChar] = (byte) id;
             }
-            if (labelCount == 0) {
-                throw new IllegalArgumentException("No label mappings found");
-            }
-            String[] idToLabel = Arrays.copyOf(labels, labelCount);
 
-            byte[] grid = new byte[xCount * yCount];
+            long totalCellsLong = (long) xCount * (long) yCount;
+            if (totalCellsLong > Integer.MAX_VALUE) {
+                throw new IOException("Grid too large for byte[]: " + totalCellsLong);
+            }
+            byte[] grid = new byte[(int) totalCellsLong];
             for (int y = 0; y < yCount; y++) {
-                String row = br.readLine();
-                if (row == null) {
-                    throw new IllegalArgumentException("Unexpected EOF at grid row " + y);
-                }
-                if (row.length() != xCount) {
-                    throw new IllegalArgumentException(
-                            "Row " + y + " length " + row.length() + " != " + xCount);
-                }
-                int rowOffset = y * xCount;
-                for (int x = 0; x < xCount; x++) {
-                    char ch = row.charAt(x);
-                    int id = (ch < 128) ? charToId[ch] : -1;
-                    if (id < 0) {
-                        throw new IllegalArgumentException(
-                                "Unknown tag '" + ch + "' at (" + x + "," + y + ")");
+                reader.readGridRow(tagToId, grid, y * xCount, xCount, y);
+            }
+            return new GridMap(xCount, yCount, parentX, parentY,
+                    Arrays.copyOf(idToLabel, numLabels), labelToId, grid);
+        }
+    }
+
+    private static String trimTrailingWhitespace(String s) {
+        int end = s.length();
+        while (end > 0 && Character.isWhitespace(s.charAt(end - 1))) {
+            end--;
+        }
+        return s.substring(0, end);
+    }
+
+    /** Fast ASCII line-oriented output parser and checker using buffered byte reading. */
+    public static Result validate(Path inputPath, Path outputPath) throws IOException {
+        GridMap map = parseInput(inputPath);
+        int xCount = map.xCount;
+        int yCount = map.yCount;
+        int parentX = map.parentX;
+        int parentY = map.parentY;
+        long totalCells = (long) xCount * (long) yCount;
+
+        byte[] covered = new byte[(int) totalCells];
+        long regions = 0;
+        long totalCovered = 0;
+
+        try (InputStream outIn = new BufferedInputStream(Files.newInputStream(outputPath), IO_BUFFER_SIZE)) {
+            byte[] buf = new byte[IO_BUFFER_SIZE];
+            int pos = 0;
+            int len = 0;
+            byte[] lineBytes = new byte[1024];
+            int lineLen = 0;
+            long lineNo = 0;
+
+            while (true) {
+                if (pos >= len) {
+                    len = outIn.read(buf);
+                    pos = 0;
+                    if (len <= 0) {
+                        int trimmedLen = trimAsciiEnd(lineBytes, lineLen);
+                        if (trimmedLen == 0) {
+                            break;
+                        }
+                        // Process final line without trailing newline
+                        Result err = processRecord(lineBytes, trimmedLen, ++lineNo, map, covered);
+                        if (err != null) {
+                            return err;
+                        }
+                        regions++;
+                        totalCovered += lastArea;
+                        break;
                     }
-                    grid[rowOffset + x] = (byte) id;
+                }
+                int start = pos;
+                while (pos < len && buf[pos] != '\n') {
+                    pos++;
+                }
+                int chunk = pos - start;
+                if (lineLen + chunk > lineBytes.length) {
+                    lineBytes = Arrays.copyOf(lineBytes, Math.max(lineBytes.length * 2, lineLen + chunk));
+                }
+                System.arraycopy(buf, start, lineBytes, lineLen, chunk);
+                lineLen += chunk;
+                if (pos < len && buf[pos] == '\n') {
+                    pos++;
+                    // Trim trailing '\r' and trailing spaces
+                    int trimmedLen = trimAsciiEnd(lineBytes, lineLen);
+                    lineNo++;
+                    if (trimmedLen > 0) {
+                        Result err = processRecord(lineBytes, trimmedLen, lineNo, map, covered);
+                        if (err != null) {
+                            return err;
+                        }
+                        regions++;
+                        totalCovered += lastArea;
+                    }
+                    lineLen = 0;
                 }
             }
-            return new MapModel(xCount, yCount, parentX, parentY, idToLabel, grid);
+        }
+
+        if (totalCovered != totalCells) {
+            for (int y = 0; y < yCount; y++) {
+                int rowOff = y * xCount;
+                for (int x = 0; x < xCount; x++) {
+                    if (covered[rowOff + x] == 0) {
+                        return new Result(false, regions, totalCells,
+                                "Uncovered cell at (" + x + "," + y + ") expected label '"
+                                        + map.idToLabel[map.grid[rowOff + x] & 0xFF]
+                                        + "' (covered " + totalCovered + "/" + totalCells + " cells)");
+                    }
+                }
+            }
+        }
+        return new Result(true, regions, totalCells, null);
+    }
+
+    // Stored by processRecord on success so validate() avoids extra object allocations per line.
+    private static long lastArea;
+
+    private static int trimAsciiEnd(byte[] b, int len) {
+        while (len > 0 && (b[len - 1] == '\r' || b[len - 1] == ' ' || b[len - 1] == '\t')) {
+            len--;
+        }
+        return len;
+    }
+
+    private static int parseIntSlice(byte[] b, int start, int end) throws NumberFormatException {
+        while (start < end && (b[start] == ' ' || b[start] == '\t')) {
+            start++;
+        }
+        while (end > start && (b[end - 1] == ' ' || b[end - 1] == '\t')) {
+            end--;
+        }
+        if (start >= end) {
+            throw new NumberFormatException("empty int");
+        }
+        boolean neg = false;
+        if (b[start] == '-') {
+            neg = true;
+            start++;
+        }
+        if (start >= end) {
+            throw new NumberFormatException("lone minus");
+        }
+        int val = 0;
+        for (int i = start; i < end; i++) {
+            int d = b[i] - '0';
+            if (d < 0 || d > 9) {
+                throw new NumberFormatException("non-digit");
+            }
+            val = val * 10 + d;
+        }
+        return neg ? -val : val;
+    }
+
+    private static Result processRecord(byte[] line, int len, long lineNo, GridMap map, byte[] covered) {
+        len = trimAsciiEnd(line, len);
+        if (len == 0) {
+            return null;
+        }
+        String rawLine = new String(line, 0, len, StandardCharsets.UTF_8);
+        long totalCells = (long) map.xCount * (long) map.yCount;
+
+        // Locate the first 4 commas so labels containing unusual characters still work.
+        int c1 = indexOfByte(line, 0, len, (byte) ',');
+        int c2 = c1 >= 0 ? indexOfByte(line, c1 + 1, len, (byte) ',') : -1;
+        int c3 = c2 >= 0 ? indexOfByte(line, c2 + 1, len, (byte) ',') : -1;
+        int c4 = c3 >= 0 ? indexOfByte(line, c3 + 1, len, (byte) ',') : -1;
+        if (c1 < 0 || c2 < 0 || c3 < 0 || c4 < 0) {
+            return new Result(false, lineNo - 1, totalCells,
+                    "Line " + lineNo + " malformed record (expected x,y,width,height,label): " + rawLine);
+        }
+
+        int x, y, w, h;
+        try {
+            x = parseIntSlice(line, 0, c1);
+            y = parseIntSlice(line, c1 + 1, c2);
+            w = parseIntSlice(line, c2 + 1, c3);
+            h = parseIntSlice(line, c3 + 1, c4);
+        } catch (NumberFormatException e) {
+            return new Result(false, lineNo - 1, totalCells,
+                    "Line " + lineNo + " invalid integer in record: " + rawLine);
+        }
+
+        String label = new String(line, c4 + 1, len - (c4 + 1), StandardCharsets.UTF_8);
+        Integer labelObj = map.labelToId.get(label);
+        if (labelObj == null) {
+            return new Result(false, lineNo - 1, totalCells,
+                    "Line " + lineNo + " unknown label '" + label + "' in record: " + rawLine);
+        }
+        byte labelId = (byte) labelObj.intValue();
+
+        if (w <= 0 || h <= 0) {
+            return new Result(false, lineNo - 1, totalCells,
+                    "Line " + lineNo + " non-positive dimensions in record: " + rawLine);
+        }
+        if (x < 0 || y < 0 || (long) x + w > map.xCount || (long) y + h > map.yCount) {
+            return new Result(false, lineNo - 1, totalCells,
+                    "Line " + lineNo + " out of map bounds (" + map.xCount + "x" + map.yCount + "): " + rawLine);
+        }
+        if (x / map.parentX != (x + w - 1) / map.parentX
+                || y / map.parentY != (y + h - 1) / map.parentY) {
+            return new Result(false, lineNo - 1, totalCells,
+                    "Line " + lineNo + " crosses parent region boundary ("
+                            + map.parentX + "x" + map.parentY + "): " + rawLine);
+        }
+
+        int xCount = map.xCount;
+        byte[] grid = map.grid;
+        for (int cy = y; cy < y + h; cy++) {
+            int rowOff = cy * xCount;
+            for (int cx = x; cx < x + w; cx++) {
+                int idx = rowOff + cx;
+                if (grid[idx] != labelId) {
+                    return new Result(false, lineNo - 1, totalCells,
+                            "Line " + lineNo + " label mismatch at cell (" + cx + "," + cy
+                                    + "): expected '" + map.idToLabel[grid[idx] & 0xFF]
+                                    + "', got '" + label + "' in record: " + rawLine);
+                }
+                if (covered[idx] != 0) {
+                    return new Result(false, lineNo - 1, totalCells,
+                            "Line " + lineNo + " overlaps already-covered cell (" + cx + "," + cy
+                                    + ") in record: " + rawLine);
+                }
+                covered[idx] = 1;
+            }
+        }
+        lastArea = (long) w * (long) h;
+        return null;
+    }
+
+    private static int indexOfByte(byte[] arr, int from, int end, byte target) {
+        for (int i = from; i < end; i++) {
+            if (arr[i] == target) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 2) {
+            System.err.println("Usage: java Validator <inputFile> <outputFile>");
+            System.exit(2);
+        }
+        Path inPath = Paths.get(args[0]);
+        Path outPath = Paths.get(args[1]);
+        Result r = validate(inPath, outPath);
+        if (r.passed) {
+            System.out.printf(Locale.ROOT,
+                    "PASS | regions=%d | cells=%d | ratio=%.6f%n",
+                    r.regions, r.cells, r.ratio);
+        } else {
+            System.out.printf(Locale.ROOT,
+                    "FAIL | regions=%d | cells=%d | ratio=%.6f | %s%n",
+                    r.regions, r.cells, r.ratio, r.failureDetail);
+            System.exit(1);
         }
     }
 }

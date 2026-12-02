@@ -1,71 +1,65 @@
 # Spatial Block Compression (CSE201)
 
 ## Group Members
+- `<FILL IN MEMBER NAMES>`
 
-| No. | Full Name | Student ID | Contribution |
-| --- | --- | --- | --- |
-| 1 | `[TODO: Member 1 Name]` | `[TODO: ID]` | `[TODO: Role / Contribution]` |
-| 2 | `[TODO: Member 2 Name]` | `[TODO: ID]` | `[TODO: Role / Contribution]` |
-| 3 | `[TODO: Member 3 Name]` | `[TODO: ID]` | `[TODO: Role / Contribution]` |
+## Repository / Directory Layout
+- `Main.java` — Spatial block compressor (reads one 2D map from `stdin`, writes `x,y,width,height,label` records to `stdout`).
+- `Validator.java` — Standalone exact-cover, bounds, parent-containment, and label-preservation checker.
+- `Benchmark.java` — Automated test runner (`0.in`–`8.in`), ablation comparator (`--compare`), and synthetic 4M-cell / edge-case stress suite (`--stress`).
+- `analysis.md` — Algorithm design, complexity proofs, experimental comparisons, and benchmark report.
+- `README.md` — Build, run, and verification instructions.
 
-**Test Machine Specs (for benchmark reproduction):** `[TODO: e.g., CPU, RAM, OS, JDK version]`
+## Requirements & Configuration
+- **Java**: Standard JDK 11+ (tested on OpenJDK Temurin `25.0.4.1 LTS`, default JVM heap settings).
+- **Dependencies**: Java standard library only; no external packages and no `package` declarations.
+- **Limits**: Compiles from `solution/` via `javac *.java` and executes via `java Main` within the 5-second per-map limit and 1 MiB source-size limit (`75,852` bytes combined across all `.java` files).
 
-## Files in `solution/`
-
-- `Main.java` — Standalone 2D spatial block compressor (`stdin` -> `stdout`).
-- `Validator.java` — Independent partition validator (`java Validator <input> <output>`).
-- `Benchmark.java` — Automated subprocess test runner, validator, and Markdown reporter.
-- `analysis.md` — Algorithm analysis, complexity proofs, experiments, and benchmark results.
-- `README.md` — Build, usage instructions, and project overview.
-
-## Build Instructions
-
-From the `solution/` directory (requires standard JDK, no external libraries):
-
+## Build
+Run from inside the `solution/` directory:
 ```bash
 javac *.java
 ```
 
-## Run Commands
+## Run Compressor
+Reads one map from standard input and writes compressed rectangles to standard output:
+```bash
+java Main < ../tests/0.in
+```
+To save output to a file:
+```bash
+java Main < ../tests/7.in > out_7.txt
+```
+Optional ablation mode flag (defaults to `CHORD_MIS_BEST` when omitted):
+```bash
+java Main --algo=ROW_RLE < ../tests/3.in
+java Main --algo=DUAL_RLE < ../tests/3.in
+java Main --algo=GREEDY < ../tests/3.in
+java Main --algo=CHORD_MIS < ../tests/3.in
+java Main --algo=CHORD_MIS_BEST < ../tests/3.in
+```
 
-### 1. Run Compressor (`Main`)
-Reads a single 2D map from standard input (`stdin`) and writes region records to standard output (`stdout`).
-
-- **Linux / macOS / Git Bash:**
-  ```bash
-  java Main < ../tests/0.in > 0.out
-  ```
-- **Windows PowerShell:**
-  ```powershell
-  Get-Content -Raw ..\tests\0.in | java Main > 0.out
-  ```
-  *(Or using `cmd /c "java Main < ..\tests\0.in > 0.out"`, which preserves raw CRLF/bytes directly.)*
-
-### 2. Run Validator (`Validator`)
-Checks formatting, positive dimensions, map bounds, parent-block boundaries, zero overlaps, zero gaps, and exact label reconstruction:
-
+## Run Validator
+Checks exact cell coverage, zero overlap, label preservation, map bounds, and parent-region containment:
 ```bash
 java Validator ../tests/0.in ../tests/0.out
 ```
-
-Expected output on success (exit code `0`):
-```text
-VALID regions=4 cells=16 ratio=0.250000
-```
-On failure, prints `INVALID: <reason>` and exits with code `1`.
-
-### 3. Run Benchmark (`Benchmark`)
-Runs `java -cp . Main` as a separate JVM process for every `*.in` file in a directory, validates every output, and prints a Markdown summary table:
-
+Or validate compressor output directly:
 ```bash
-java Benchmark ../tests out
+java Main < ../tests/4.in > out_4.txt
+java Validator ../tests/4.in out_4.txt
 ```
 
-*(Note: remove temporary `out/` and `*.class` artifacts if packaging a clean source submission, or keep only required files per course submission rules.)*
-
-## Coordinate & Y-Axis Convention Note
-
-Confirmed directly against `tests/0.in` and `tests/0.out`:
-- Coordinates `(x, y)` are zero-based integers (`0 <= x < x_count`, `0 <= y < y_count`).
-- The **first grid text row** in the input file corresponds to **`y = 0`**, the second row to `y = 1`, and the `k`-th grid row to `y = k - 1`.
-- Each output line `x,y,width,height,label` covers `x .. x + width - 1` horizontally and `y .. y + height - 1` vertically, using the mapped label name (e.g., `sea`, not `A`).
+## Run Benchmark & Stress Suite
+Run the full public suite (`0.in`–`8.in`) using clean `java Main` subprocesses + `Validator`:
+```bash
+java Benchmark
+```
+Compare all five algorithmic variants (`ROW_RLE`, `DUAL_RLE`, `GREEDY`, `CHORD_MIS`, `CHORD_MIS_BEST`):
+```bash
+java Benchmark --compare
+```
+Generate and validate synthetic 4,194,304-cell worst-case and edge-case maps (`1x1`, `1x4096`, `4096x1`, checkerboards, random noise, giant/tiny parents, CRLF/LF without trailing newline, unusual label characters):
+```bash
+java Benchmark --stress
+```
